@@ -63,7 +63,7 @@ class IntentPredictService(BaseModuleService):
         """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。"""
         text = text.strip()
         if len(text) < 2:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True, "准入引用": None}
 
         # 收集所有已确认的意图类别及其关键词
         categories = [
@@ -71,7 +71,7 @@ class IntentPredictService(BaseModuleService):
             if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
         ]
         if not categories:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True, "准入引用": None}
 
         # 收集已确认关键词库
         keywords = [
@@ -102,13 +102,23 @@ class IntentPredictService(BaseModuleService):
                 if kw_text:
                     examples.append((cat_name, kw_text))
 
-        # 添加已确认的标注数据作为训练样本
+        # 添加已确认的标注数据作为训练样本（未登记进准入清单的旧链路保留兼容）
         for row in store.rows("label_tool"):
             if row.get("status") == "已确认":
                 label = row.get("标注类别")
                 raw_text = row.get("原始文本")
                 if label and raw_text:
                     examples.append((label, raw_text))
+
+        # 批次准入清单：只消费实际交付成功的标注，草稿与已撤回来源不会进入
+        admission_refs: list[dict[str, Any]] = []
+        from app.services.admission_batch import AdmissionBatchService
+        for snapshot in AdmissionBatchService().effective_corpus():
+            label = snapshot.get("真实标签")
+            raw_text = snapshot.get("原文")
+            if label and raw_text:
+                examples.append((label, raw_text))
+                admission_refs.append(snapshot)
 
         # 添加 human_review 已确认的修正记录（反馈回流）
         for row in store.rows("human_review"):
@@ -120,7 +130,7 @@ class IntentPredictService(BaseModuleService):
                     examples.append((corrected, reason))
 
         if not examples:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True, "准入引用": None}
 
         # TF-IDF 计算
         documents = [_tokenize(sample) for _, sample in examples]
@@ -140,11 +150,29 @@ class IntentPredictService(BaseModuleService):
 
         ranked = sorted(scores, key=lambda lbl: scores[lbl][0], reverse=True)
         if not ranked:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True, "准入引用": None}
 
         best_label = ranked[0]
         best_score, best_sample = scores[best_label]
         runner_up_score = scores[ranked[1]][0] if len(ranked) > 1 else 0.0
+
+        # 命中样本若来自批次准入清单，向当前咨询说明引用到了什么实质公开子项
+        admission_hit = next(
+            (snap for snap in admission_refs if snap.get("原文") == best_sample),
+            None,
+        )
+        reference = None
+        if admission_hit:
+            reference = {
+                "原文": admission_hit["原文"],
+                "真实标签": admission_hit["真实标签"],
+                "来源身份": admission_hit["来源身份"],
+                "来源登记编号": admission_hit["来源登记编号"],
+                "批次编号": admission_hit["批次编号"],
+                "子项编号": admission_hit["子项编号"],
+                "准入子项id": admission_hit["子项id"],
+                "交付时间": admission_hit["交付时间"],
+            }
 
         # 从阈值配置读取判断标准
         min_conf = _get_threshold("min_confidence", 0.15)
@@ -158,6 +186,7 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            "准入引用": reference,
         }
 
     def compute_model_stats(self) -> dict[str, Any]:

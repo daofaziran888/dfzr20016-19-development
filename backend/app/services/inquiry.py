@@ -56,6 +56,14 @@ class InquiryService(BaseModuleService):
         pred_text = result.get("预测分类", "未分类")
         pred_score = result.get("置信度分数", 0)
         needs_review = result.get("需人工复核", False)
+        reference = result.get("准入引用")
+        reference_note = ""
+        if reference:
+            # 落库保留样本出处：即使下一轮来源被撤回，旧预测仍能查到引用的准入子项
+            reference_note = (
+                f" | 引用准入:{reference['批次编号']}/{reference['子项编号']}"
+                f"/{reference['来源身份']}/标签={reference['真实标签']}"
+            )
 
         # 创建意图预测记录
         with store.edit("intent_predict"):
@@ -72,7 +80,9 @@ class InquiryService(BaseModuleService):
                 "负责人": inquiry.get("负责人", ""),
                 "生效版本": "v1.0",
                 "备注说明": f"自动触发预测 咨询INQU-{inquiry['id']:04d}"
-                + (" | 需人工复核" if needs_review else ""),
+                + (" | 需人工复核" if needs_review else "")
+                + reference_note,
+                "准入引用": reference,
                 "status": "草稿",
                 "pending": True,
                 "abnormal": needs_review,

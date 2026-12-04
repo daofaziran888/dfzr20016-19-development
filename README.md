@@ -15,10 +15,12 @@
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
-│   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
-│   ├── app/services/<key>.py    每个模块独立领域逻辑
-│   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/routers/resource.py     通用查询/导出/登记/动作接口
+│   ├── app/routers/admission.py    批次准入清单专用接口
+│   ├── app/services/<key>.py       每个模块独立领域逻辑
+│   ├── app/services/admission_batch.py  批次准入、终审投递、恢复交接、语料追溯
+│   ├── app/services/base.py        共享服务骨架
+│   └── app/store.py            内存数据仓库与示例数据
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -67,6 +69,7 @@ npm run dev
 | 质检抽样 | `quality` | 质检记录 | 被检咨询、质检标准、抽检评分 |
 | 知识条目 | `knowledge` | 知识库 | 条目标题、所属分类、内容摘要 |
 | 标注工具 | `label_tool` | 标注数据 | 原始文本、标注类别、标注人员 |
+| 批次准入清单 | `admission_batch` | 准入批次/准入子项 | 批次编号、来源身份、原文、真实标签、子项状态、交付回执 |
 | 阈值配置 | `threshold` | 配置参数 | 参数名称、当前阈值、生效时间 |
 
 ## 约定
@@ -79,3 +82,27 @@ npm run dev
 ## 工作台使用
 
 分类器在本机用带标签的反馈样本构建 TF-IDF 向量，按余弦相似度寻找邻近样本。样本不足或类别分数接近时转人工复核，复核记录会进入后续预测。无需模型密钥。
+
+## 批次准入清单
+
+标注工具缺少把同批草稿标注批量转成训练材料的操作，新增「批次准入清单」模块（`admission_batch`），让管理员多选核对过的原文和真实标签，登记哪些材料可以提供给意图预测。
+
+准入规则：
+
+- 只有管理员本次明确选中的行会进入批次；文件或工作台随后补的行必须在自己的批次里另行确认，终审后的批次拒绝补登。
+- 同一条咨询若两个来源给出不同类别，两条来源以「标注人/登记编号」身份分别保留，不做合并。
+- 终审前的草稿、已撤回来源在终审或恢复复核时判为「已失效」，不能计入训练；终审已受理但尚未交付时 L2 在单条入口撤回，恢复交接会把该问题标记为转人工。
+- 投给模型的回执中断时批次停在「投递中断」，已完成项回执原样保留；恢复交接只复核未交付子项，来源改判与同一来源重复接收都在子项「来历」和批次事件中分别留痕可查。
+- 意图预测只消费实际「已交付」的准入快照（`GET /api/admission/corpus`），预测结果带 `准入引用` 字段说明命中的批次、子项和来源身份；从预测行可关联到准入清单实质公开的子项（`GET /api/admission/batches/{id}/items/{item_id}`）。
+- 上一轮已交付的样本出处随预测记录落库；终审完成与撤回同时发生时，旧预测仍可查到样本出处，本轮只能消费实际交付成功的标注。
+
+专用接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/admission/batches` | 登记管理员选中的来源行，生成或追加草稿批次 |
+| `POST /api/admission/batches/{id}/final-review` | L1 终审受理并投递，`delivered_item_ids` 模拟回执中断 |
+| `POST /api/admission/batches/{id}/resume` | 恢复交接，保留完成项回执、复核未交付项 |
+| `GET /api/admission/corpus` | 意图预测实际生效的已交付语料快照 |
+| `POST /api/admission/explain-reference` | 按当前咨询原文说明引用到的准入子项 |
+| `GET /api/admission/batches/{id}/items/{item_id}` | 从预测命中详情关联回准入子项及来历 |
